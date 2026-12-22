@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Copy your desktop colours and wallpaper into the tui SDDM theme.
+
+SDDM runs as its own user and can't read your home, so this writes theme.conf.user
+(which SDDM reads on top of theme.conf) and copies the wallpaper into the theme folder.
+Writing there needs root; the script asks sudo for the final copy only.
+
+    sddm-tui-sync                     # hyprhue palette if present, else pywal; current wallpaper
+    sddm-tui-sync --wallpaper ~/a.jpg # pick the image yourself
+    sddm-tui-sync --no-wallpaper      # colours only
+    sddm-tui-sync --print             # show the file instead of installing it
+    sddm-tui-sync --reset             # remove theme.conf.user and the copied wallpaper
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+THEME_DIR = Path("/usr/share/sddm/themes/tui")
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+WALLPAPER_NAME = "backgrounds/user"
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+
+
+def hyprhue_palette(path: Path) -> dict:
+    p = json.loads(path.read_text())
+    d, l, b = p["dark"], p["light"], p["bright"]
+    # hyprhue's accent names follow terminal slots, not hues: "cyan" is the red-pink,
+    # "red" the amber, "orange" the green. These are the ones its own configs use.
+    return {
+        "ColorBase": d[6], "ColorSurface": d[5], "ColorBorder": d[1], "ColorBorderFocus": l[2],
+        "ColorText": l[8], "ColorMuted": l[3], "ColorDim": d[2], "ColorAccent": l[2],
+        "ColorAccentText": d[7], "ColorSelection": d[1], "ColorError": b["cyan"],
+        "ColorWarning": b["red"], "ColorSuccess": b["orange"], "ColorShadow": d[8],
+        "BackgroundColor": d[6],
+    }
+
+
+def wal_palette(path: Path) -> dict:
+    p = json.loads(path.read_text())
+    s, c = p["special"], p["colors"]
+    return {
+        "ColorBase": s["background"], "ColorSurface": c["color0"], "ColorBorder": c["color8"],
+        "ColorBorderFocus": c["color4"], "ColorText": s["foreground"], "ColorMuted": c["color7"],
+        "ColorDim": c["color8"], "ColorAccent": c["color4"], "ColorAccentText": s["background"],
+        "ColorSelection": c["color8"], "ColorError": c["color1"], "ColorWarning": c["color3"],
+        "ColorSuccess": c["color2"], "ColorShadow": "#000000", "BackgroundColor": s["background"],
+    }
+
+
+def run(cmd: list[str]) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def current_wallpaper(wal_json: Path) -> Path | None:
+    """Same lookup order as hyprhue: awww, swww, hyprpaper, then pywal's record."""
+    for cmd in (["awww", "query"], ["swww", "query"]):
+        m = re.search(r"image:\s*(.+)$", run(cmd), re.M)
+        if m:
+            return Path(m.group(1).strip())
+    m = re.search(r"=\s*(/.+)$", run(["hyprctl", "hyprpaper", "listactive"]), re.M)
+    if m:
+        return Path(m.group(1).strip())
+    if wal_json.is_file():
+        w = json.loads(wal_json.read_text()).get("wallpaper")
+        if w:
+            return Path(w)
+    return None
+
+
+def read_general(path: Path) -> dict[str, str]:
+    """[General] keys of an SDDM ini file, in order."""
+    out, section = {}, None
+    if not path.is_file():
+        return out
+    for line in path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if not line or line[0] in "#;":
+            continue
+        m = re.fullmatch(r"\[(.+)\]", line)
+        if m:
+            section = m.group(1)
+        elif section == "General" and "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def install(files: dict[str, Path], remove: list[str], theme: Path) -> None:
+    """Copy files into the theme dir (and delete `remove`), with sudo if we can't write it."""
+    writable = os.access(theme, os.W_OK)
+    sudo = [] if writable else ["sudo"]
+    for rel in remove:
+        target = theme / rel
+        if target.exists():
+            subprocess.run(sudo + ["rm", "-f", str(target)], check=True)
+    for rel, src in files.items():
+        target = theme / rel
+        subprocess.run(sudo + ["install", "-Dm644", str(src), str(target)], check=True)
+        print(f"wrote {target}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--theme-dir", type=Path, default=THEME_DIR)
+    ap.add_argument("--source", choices=["auto", "hyprhue", "wal", "none"], default="auto",
+                    help="palette to copy (default: hyprhue if present, else pywal)")
+    ap.add_argument("--wallpaper", type=Path, help="image to use (default: the current wallpaper)")
+    ap.add_argument("--no-wallpaper", action="store_true", help="keep the theme's background")
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra theme.conf key, e.g. --set Dim=0.4 (repeatable)")
+    ap.add_argument("--print", action="store_true", help="print theme.conf.user and exit")
+    ap.add_argument("--reset", action="store_true", help="remove theme.conf.user and the copied wallpaper")
+    args = ap.parse_args()
+
+    theme = args.theme_dir
+    if not (theme / "metadata.desktop").is_file():
+        print(f"{theme} is not an SDDM theme folder (no metadata.desktop)", file=sys.stderr)
+        return 1
+    old_walls = [str(p.relative_to(theme)) for p in (theme / "backgrounds").glob("user.*")]
+
+    if args.reset:
+        install({}, ["theme.conf.user", *old_walls], theme)
+        print("removed theme.conf.user and the copied wallpaper")
+        return 0
+
+    hyprhue_json = CACHE / "hyprhue" / "colors.json"
+    wal_json = CACHE / "wal" / "colors.json"
+    values: dict[str, str] = {}
+    source = args.source
+    if source == "auto":
+        source = "hyprhue" if hyprhue_json.is_file() else "wal" if wal_json.is_file() else "none"
+    try:
+        if source == "hyprhue":
+            values.update(hyprhue_palette(hyprhue_json))
+        elif source == "wal":
+            values.update(wal_palette(wal_json))
+    except (OSError, KeyError, IndexError, json.JSONDecodeError) as e:
+        print(f"can't read the {source} palette: {e}", file=sys.stderr)
+        return 1
+    if source == "none":
+        print("no hyprhue or pywal palette found; keeping the theme's colours", file=sys.stderr)
+
+    files: dict[str, Path] = {}
+    wall = None if args.no_wallpaper else (args.wallpaper or current_wallpaper(wal_json))
+    if wall is not None:
+        wall = wall.expanduser().resolve()
+        if not wall.is_file() or wall.suffix.lower() not in IMAGE_EXT:
+            print(f"wallpaper {wall} is missing or not an image; keeping the theme's background", file=sys.stderr)
+            wall = None
+    if wall is not None:
+        rel = WALLPAPER_NAME + wall.suffix.lower()
+        files[rel] = wall
+        values["Background"] = rel
+    elif args.wallpaper is None and not args.no_wallpaper:
+        print("couldn't find the current wallpaper; use --wallpaper FILE", file=sys.stderr)
+
+    for kv in args.set:
+        k, sep, v = kv.partition("=")
+        if not sep or not k.strip():
+            print(f"--set needs KEY=VALUE, got {kv!r}", file=sys.stderr)
+            return 2
+        values[k.strip()] = v.strip()
+
+    # Keep keys this run doesn't set (e.g. ones written by sddm-tui-colors or by hand).
+    merged = {k: v for k, v in read_general(theme / "theme.conf.user").items() if k not in values}
+    merged.update(values)
+    origin = f"{source} palette" if source != "none" else "no palette"
+    text = "[General]\n# Written by sddm-tui-sync (" + origin + "). Other keys are kept when it runs again.\n"
+    text += "".join(f"{k}={v}\n" for k, v in merged.items())
+
+    if args.print:
+        sys.stdout.write(text)
+        if wall is not None:
+            print(f"# wallpaper: {wall} -> {theme / WALLPAPER_NAME}{wall.suffix.lower()}")
+        return 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conf = Path(tmp) / "theme.conf.user"
+        conf.write_text(text)
+        files["theme.conf.user"] = conf
+        stale = [w for w in old_walls if w not in files]
+        install(files, stale, theme)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

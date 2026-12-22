@@ -1,0 +1,15 @@
+[SddmGreeterTheme]
+Name=tui
+Description=Terminal-style login screen: box-drawn window, tty-clock, tmux status line, blurred wallpaper
+Author=TheElevatedOne
+Copyright=(c) 2026 TheElevatedOne
+License=GPL-3.0-or-later
+Type=sddm-theme
+Version=1.1.0
+Website=https://github.com/TheElevatedOne/sddm-theme-tui
+Screenshot=preview.png
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=tui
+Theme-API=2.0
+QtVersion=6

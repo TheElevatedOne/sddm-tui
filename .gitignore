@@ -1,0 +1,4 @@
+build/
+theme/theme.conf.user
+theme/backgrounds/user.*
+__pycache__/

@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Colour the tui SDDM theme from its background image.
+
+Finds the image's accent hue, builds a dark palette around it and writes the Color* keys
+into theme.conf.user. Other keys in that file (Background, Dim, ...) are kept.
+
+    sddm-tui-colors                    # use the Background the theme is set to
+    sddm-tui-colors ~/pic.jpg          # use this image for the colours (Background is unchanged)
+    sddm-tui-colors --set-background ~/pic.jpg   # copy it in as the Background too
+    sddm-tui-colors --preview          # print the palette as colour swatches, write nothing
+    sddm-tui-colors --hue 120          # skip the image and use this hue
+    sddm-tui-colors --reset            # drop the Color* keys again
+
+The accent is the peak of a hue histogram over the image's colourful mid-tone pixels;
+grays, near-black and near-white pixels are ignored. An image with no clear accent gets a
+neutral gray palette. Images are decoded with ImageMagick (`magick`), or ffmpeg if that
+is missing. Writing into the theme folder needs root, so the final copy goes through sudo.
+"""
+import argparse
+import colorsys
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+THEME_DIR = Path("/usr/share/sddm/themes/tui")
+SAMPLE = 96                  # the image is scaled to SAMPLE×SAMPLE before counting
+BINS = 36                    # 10° hue bins
+MIN_COLOURFUL = 0.03         # share of pixels that must be colourful to count as an accent
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif", ".jxl"}
+COLOR_KEYS = ("ColorBase", "ColorSurface", "ColorBorder", "ColorBorderFocus", "ColorText", "ColorMuted",
+              "ColorDim", "ColorAccent", "ColorAccentText", "ColorSelection", "ColorError",
+              "ColorWarning", "ColorSuccess", "ColorShadow", "BackgroundColor")
+
+
+# ── image ────────────────────────────────────────────────────────────────────
+def decode(path: Path) -> bytes:
+    """Return SAMPLE×SAMPLE RGB pixels (first frame for animations)."""
+    if shutil.which("magick"):
+        cmd = ["magick", f"{path}[0]", "-colorspace", "sRGB", "-resize", f"{SAMPLE}x{SAMPLE}!",
+               "-depth", "8", "rgb:-"]
+    elif shutil.which("ffmpeg"):
+        cmd = ["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "1",
+               "-vf", f"scale={SAMPLE}:{SAMPLE}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    else:
+        raise RuntimeError("needs ImageMagick (magick) or ffmpeg to read images")
+    out = subprocess.run(cmd, capture_output=True, timeout=60)
+    if out.returncode != 0 or len(out.stdout) < SAMPLE * SAMPLE * 3:
+        raise RuntimeError(f"couldn't decode {path}: {out.stderr.decode(errors='replace').strip()}")
+    return out.stdout[:SAMPLE * SAMPLE * 3]
+
+
+def accent(pixels: bytes) -> tuple[float, float] | None:
+    """(hue in degrees, palette saturation 0-1), or None when the image has no clear accent."""
+    hist = [0.0] * BINS
+    samples = []
+    total = len(pixels) // 3
+    for i in range(0, len(pixels), 3):
+        r, g, b = pixels[i] / 255, pixels[i + 1] / 255, pixels[i + 2] / 255
+        h, s, v = colorsys.rgb_to_hsv(r, g, b)
+        if s < 0.25 or v < 0.15 or v > 0.97:
+            continue
+        w = s * v
+        hist[int(h * BINS) % BINS] += w
+        samples.append((h * 360, s, w))
+    if sum(1 for _ in samples) < total * MIN_COLOURFUL:
+        return None
+    # Smooth around the circle so a hue split across two bins still wins.
+    smooth = [hist[(i - 1) % BINS] + 2 * hist[i] + hist[(i + 1) % BINS] for i in range(BINS)]
+    peak = (max(range(BINS), key=smooth.__getitem__) + 0.5) * 360 / BINS
+    # Refine: weighted circular mean of the pixels within 20° of the peak.
+    x = y = wsum = 0.0
+    sats = []
+    for h, s, w in samples:
+        d = (h - peak + 180) % 360 - 180
+        if abs(d) <= 20:
+            x += w * math.cos(math.radians(h))
+            y += w * math.sin(math.radians(h))
+            wsum += w
+            sats.append(s)
+    if wsum == 0:
+        return None
+    hue = math.degrees(math.atan2(y, x)) % 360
+    sats.sort()
+    median = sats[len(sats) // 2]
+    return hue, min(0.88, max(0.45, 0.35 + 0.6 * median))
+
+
+# ── palette ──────────────────────────────────────────────────────────────────
+def hsl(h: float, s: float, l: float) -> str:
+    r, g, b = colorsys.hls_to_rgb((h % 360) / 360, max(0, min(1, l)), max(0, min(1, s)))
+    return "#{:02x}{:02x}{:02x}".format(round(r * 255), round(g * 255), round(b * 255))
+
+
+def luminance(hex_: str) -> float:
+    def ch(c):
+        c = int(c, 16) / 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (ch(hex_[i:i + 2]) for i in (1, 3, 5))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a: str, b: str) -> float:
+    la, lb = sorted((luminance(a), luminance(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+def status_hue(target: float, hue: float, s: float) -> float:
+    """Status colours keep their meaning, but move off the accent hue if they'd look the same."""
+    if s == 0:
+        return target
+    d = (target - hue + 180) % 360 - 180
+    if abs(d) < 25:
+        return target + (25 - abs(d)) * (1 if d >= 0 else -1)
+    return target
+
+
+def palette(hue: float, s: float) -> dict[str, str]:
+    """Dark palette with the same lightness steps as the shipped (hyprhue) colours."""
+    p = {
+        "ColorBase": hsl(hue, s * 0.95, 0.07),
+        "ColorSurface": hsl(hue, s * 0.95, 0.10),
+        "ColorBorder": hsl(hue, s, 0.28),
+        "ColorBorderFocus": hsl(hue, s, 0.58),
+        "ColorText": hsl(hue, s * 0.4, 0.97),
+        "ColorMuted": hsl(hue, s * 0.85, 0.64),
+        "ColorDim": hsl(hue, s, 0.24),
+        "ColorAccent": hsl(hue, s, 0.58),
+        "ColorAccentText": hsl(hue, s, 0.03),
+        "ColorSelection": hsl(hue, s, 0.28),
+        "ColorError": hsl(status_hue(345, hue, s), 0.8, 0.64),
+        "ColorWarning": hsl(status_hue(42, hue, s), 0.8, 0.64),
+        "ColorSuccess": hsl(status_hue(125, hue, s), 0.75, 0.62),
+        "ColorShadow": "#000000",
+    }
+    # Blues and purples are dark at the same lightness: lighten the accent until the dark
+    # text drawn on it (buttons, highlighted rows, the status line) reaches 4.5:1.
+    l = 0.58
+    while contrast(p["ColorAccent"], p["ColorAccentText"]) < 4.5 and l < 0.80:
+        l += 0.02
+        p["ColorAccent"] = p["ColorBorderFocus"] = hsl(hue, s, l)
+    # Blues and purples are dark at the same lightness; keep muted text readable on the base.
+    if contrast(p["ColorMuted"], p["ColorBase"]) < 4.5:
+        p["ColorMuted"] = hsl(hue, s * 0.85, 0.72)
+    p["BackgroundColor"] = p["ColorBase"]
+    return p
+
+
+# ── theme.conf ───────────────────────────────────────────────────────────────
+def read_general(path: Path) -> dict[str, str]:
+    """[General] keys of an SDDM ini file, in order."""
+    out, section = {}, None
+    if not path.is_file():
+        return out
+    for line in path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if not line or line[0] in "#;":
+            continue
+        m = re.fullmatch(r"\[(.+)\]", line)
+        if m:
+            section = m.group(1)
+        elif section == "General" and "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def install(files: dict[str, Path], theme: Path, remove: list[str] = ()) -> None:
+    sudo = [] if os.access(theme, os.W_OK) else ["sudo"]
+    for rel in remove:
+        if (theme / rel).exists():
+            subprocess.run(sudo + ["rm", "-f", str(theme / rel)], check=True)
+    for rel, src in files.items():
+        subprocess.run(sudo + ["install", "-Dm644", str(src), str(theme / rel)], check=True)
+        print(f"wrote {theme / rel}")
+
+
+def swatches(p: dict[str, str]) -> str:
+    rows = []
+    for k, v in p.items():
+        r, g, b = (int(v[i:i + 2], 16) for i in (1, 3, 5))
+        rows.append(f"\x1b[48;2;{r};{g};{b}m      \x1b[0m {v}  {k}")
+    return "\n".join(rows)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("image", nargs="?", type=Path, help="image to take the colours from (default: the theme's Background)")
+    ap.add_argument("--theme-dir", type=Path, default=THEME_DIR)
+    ap.add_argument("--set-background", type=Path, metavar="IMAGE",
+                    help="copy IMAGE into the theme, make it the Background and colour from it")
+    ap.add_argument("--hue", type=float, help="use this hue (0-360) instead of reading an image")
+    ap.add_argument("--saturation", type=float, help="override the palette saturation (0-1)")
+    ap.add_argument("--preview", action="store_true", help="print the palette and exit")
+    ap.add_argument("--print", action="store_true", help="print the new theme.conf.user and exit")
+    ap.add_argument("--reset", action="store_true", help="remove the Color* keys from theme.conf.user")
+    args = ap.parse_args()
+
+    theme = args.theme_dir
+    if not (theme / "metadata.desktop").is_file():
+        print(f"{theme} is not an SDDM theme folder (no metadata.desktop)", file=sys.stderr)
+        return 1
+    user_conf = theme / "theme.conf.user"
+    user = read_general(user_conf)
+    files: dict[str, Path] = {}
+    remove: list[str] = []
+
+    if args.reset:
+        values = {k: v for k, v in user.items() if k not in COLOR_KEYS}
+    else:
+        if args.set_background:
+            src = args.set_background.expanduser().resolve()
+            if not src.is_file() or src.suffix.lower() not in IMAGE_EXT:
+                print(f"{src} is missing or not an image", file=sys.stderr)
+                return 1
+            rel = "backgrounds/user" + src.suffix.lower()
+            files[rel] = src
+            remove = [str(p.relative_to(theme)) for p in (theme / "backgrounds").glob("user.*")
+                      if str(p.relative_to(theme)) != rel]
+            user["Background"] = rel
+            image = src
+        elif args.image:
+            image = args.image.expanduser().resolve()
+        else:
+            bg = user.get("Background") or read_general(theme / "theme.conf").get("Background", "")
+            image = (theme / bg) if bg and not os.path.isabs(bg) else Path(bg) if bg else None
+
+        if args.hue is not None:
+            hue, sat, where = args.hue % 360, 0.82, f"hue {args.hue % 360:.0f}"
+        else:
+            if image is None or not image.is_file():
+                print(f"no background image to read ({image or 'Background is empty'}); "
+                      "pass an image or --hue", file=sys.stderr)
+                return 1
+            try:
+                found = accent(decode(image))
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                print(e, file=sys.stderr)
+                return 1
+            if found is None:
+                hue, sat, where = 0.0, 0.0, f"{image.name}: no clear accent, neutral palette"
+            else:
+                hue, sat = found
+                where = f"{image.name}: hue {hue:.0f}, saturation {sat:.2f}"
+        if args.saturation is not None:
+            sat = max(0.0, min(1.0, args.saturation))
+        pal = palette(hue, sat)
+        print(where, file=sys.stderr)
+        if args.preview:
+            print(swatches(pal))
+            return 0
+        values = {k: v for k, v in user.items() if k not in COLOR_KEYS}
+        values.update(pal)
+
+    text = "[General]\n# Colours written by sddm-tui-colors. Other keys are kept when it runs again.\n"
+    text += "".join(f"{k}={v}\n" for k, v in values.items())
+    if args.print:
+        sys.stdout.write(text)
+        return 0
+    with tempfile.TemporaryDirectory() as tmp:
+        conf = Path(tmp) / "theme.conf.user"
+        conf.write_text(text)
+        files["theme.conf.user"] = conf
+        install(files, theme, remove)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
