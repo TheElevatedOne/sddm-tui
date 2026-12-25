@@ -2,7 +2,7 @@
 
 ![Static Badge](https://img.shields.io/badge/CLAUDE-VIBECODED?style=for-the-badge&logo=claude&label=VIBECODED&labelColor=%23333333&color=%23de7356)
 
-An SDDM login theme that looks like Neovim in a terminal: a buffer line on top, a dashboard with a tty-clock in the middle, a lualine status line and a command line at the bottom.
+An SDDM login theme that looks like Neovim in a terminal: a buffer line on top, a dashboard with a big block clock in the middle, a lualine status line and a command line at the bottom.
 
 ![Login screen as a Neovim dashboard: a tab named login on top, a big block-digit clock, rows for user, password, session, Login and Power with their keys, and a status line that reads INSERT, the host name, the session, the date and the time](theme/preview.png)
 
@@ -150,7 +150,7 @@ Edit `/usr/share/sddm/themes/tui/theme.conf`, or put your changes in `theme.conf
 | `UserDisplay` | `name` | `name`, `realname` or `both` |
 | `PasswordEcho` | `mask` | `mask` shows one `PasswordChar` per character, `none` shows nothing (like sudo), `normal` shows the text |
 | `PasswordChar` | `*` | Mask character |
-| `ClockStyle` | `big` | `big` (tty-clock digits), `small` (one line) or `none` |
+| `ClockStyle` | `big` | `big` (the digits of [blockfont.h](https://github.com/TheElevatedOne/blockfont.h)), `small` (one line) or `none` |
 | `ClockFormat` / `DateFormat` | `hh:mm` / `dddd, d MMMM yyyy` | [Qt format strings][qtformat]. `none` hides the date |
 | `StatusBar` | `bottom` | `bottom`, `top` or `none` |
 | `StatusTimeFormat` / `StatusDateFormat` | `hh:mm` / `ddd d MMM` | `none` hides one. The date shows only when `ClockStyle` isn't `big` |

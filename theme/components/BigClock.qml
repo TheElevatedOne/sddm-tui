@@ -1,4 +1,5 @@
-// tty-clock style digits: a 3×5 bitmap per digit, each pixel two cells wide and one tall.
+// The time in the digits of blockfont.h (https://github.com/TheElevatedOne/blockfont.h): a 3×5
+// bitmap per digit, each pixel a square as tall as a line, digits half a square apart.
 // Characters other than digits and ':' (AM/PM, spaces) are printed as normal text.
 import QtQuick
 
@@ -12,16 +13,16 @@ Item {
 
     readonly property var glyphs: ({
         "0": ["111", "101", "101", "101", "111"],
-        "1": ["001", "001", "001", "001", "001"],
+        "1": ["010", "110", "010", "010", "111"],
         "2": ["111", "001", "111", "100", "111"],
-        "3": ["111", "001", "111", "001", "111"],
+        "3": ["111", "001", "011", "001", "111"],
         "4": ["101", "101", "111", "001", "001"],
         "5": ["111", "100", "111", "001", "111"],
         "6": ["111", "100", "111", "101", "111"],
         "7": ["111", "001", "001", "001", "001"],
         "8": ["111", "101", "111", "101", "111"],
         "9": ["111", "101", "111", "001", "111"],
-        ":": ["0", "1", "0", "1", "0"]
+        ":": ["000", "010", "000", "010", "000"]
     })
 
     readonly property string shown: Qt.locale().toString(now, format)
@@ -38,11 +39,11 @@ Item {
         return { big: out, rest: rest.trim() }
     }
 
-    readonly property int px: 2 * ui.cw   // one bitmap pixel
-    readonly property int gap: ui.cw * 2
+    readonly property int px: ui.ch   // one bitmap pixel, square
+    readonly property int gap: Math.round(px / 2)
 
     width: row.width + (suffix.visible ? suffix.width + ui.cw : 0)
-    height: 5 * ui.ch
+    height: 5 * px
 
     Row {
         id: row
@@ -54,7 +55,7 @@ Item {
                 required property string modelData
                 readonly property var bits: clock.glyphs[modelData]
                 width: bits[0].length * clock.px
-                height: 5 * clock.ui.ch
+                height: 5 * clock.px
                 Repeater {
                     model: 5 * glyph.bits[0].length
                     Rectangle {
@@ -63,9 +64,9 @@ Item {
                         readonly property int c: index % glyph.bits[0].length
                         visible: glyph.bits[r][c] === "1"
                         x: c * clock.px
-                        y: r * clock.ui.ch
+                        y: r * clock.px
                         width: clock.px
-                        height: clock.ui.ch
+                        height: clock.px
                         color: clock.color
                     }
                 }

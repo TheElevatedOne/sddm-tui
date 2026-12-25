@@ -1,6 +1,6 @@
 [SddmGreeterTheme]
 Name=tui
-Description=Terminal-style login screen: box-drawn window, tty-clock, tmux status line, blurred wallpaper
+Description=Terminal-style login screen: box-drawn window, block clock, tmux status line, blurred wallpaper
 Author=TheElevatedOne
 Copyright=(c) 2026 TheElevatedOne
 License=GPL-3.0-or-later
