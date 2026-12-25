@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject, QRect,
-                            QSize, Qt, QTimer, QUrl, Property, Signal, Slot)
+                            QSettings, QSize, Qt, QTimer, QUrl, Property, Signal, Slot)
 from PySide6.QtGui import QGuiApplication, QKeyEvent
 from PySide6.QtCore import QEvent
 from PySide6.QtQml import QQmlPropertyMap
@@ -136,17 +136,16 @@ class Greeter(QObject):
 
 
 def load_config(theme: Path, extra: list[str]) -> QQmlPropertyMap:
-    cp = configparser.ConfigParser(interpolation=None, strict=False)
-    cp.optionxform = str
     meta = configparser.ConfigParser(interpolation=None)
     meta.optionxform = str
     meta.read(theme / "metadata.desktop")
     conf = meta.get("SddmGreeterTheme", "ConfigFile", fallback="theme.conf")
-    cp.read([theme / conf, theme / (conf + ".user")])
     cfg = QQmlPropertyMap()
-    if cp.has_section("General"):
-        for k, v in cp.items("General"):
-            cfg.insert(k, v)
+    # With Qt's own parser, as SDDM does: it has its ways with commas and quotes.
+    for file in (theme / conf, theme / (conf + ".user")):
+        ini = QSettings(str(file), QSettings.IniFormat)
+        for k in ini.allKeys():
+            cfg.insert(k, ini.value(k))
     for kv in extra:
         k, _, v = kv.partition("=")
         cfg.insert(k, v)

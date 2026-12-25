@@ -14,7 +14,8 @@ QtObject {
         const v = cfg ? cfg[key] : undefined
         if (v === undefined || v === null)
             return fallback
-        const s = String(v).trim()
+        // A value with a comma that isn't in quotes comes as a list.
+        const s = (typeof v.join === "function" ? v.join(", ") : String(v)).trim()
         return s.length ? s : fallback
     }
     function num(key, fallback) {
